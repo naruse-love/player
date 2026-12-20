@@ -1,6 +1,6 @@
 # Coriander Player
 
-一款使用 Material You 配色的本地音乐播放器。**v1.5.2**
+一款使用 Material You 配色的本地音乐播放器。**v1.5.3**
 
 ![音乐页](软件截图/音乐页.png)
 

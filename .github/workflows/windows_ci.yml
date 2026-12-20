@@ -2,6 +2,12 @@ name: CI
 
 on:
   workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -130,6 +136,34 @@ jobs:
     - name: Upload installer artifact
       uses: actions/upload-artifact@v4
       with:
-        name: "Coriander Player v1.5.2 安装包"
+        name: "Coriander Player 安装包"
         path: |
-          installer\output\CorianderPlayer_v1.5.2_Setup.exe
+          installer\output\CorianderPlayer_*_Setup.exe
+
+    - name: Publish GitHub Release
+      if: startsWith(github.ref, 'refs/tags/v')
+      shell: pwsh
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        $ErrorActionPreference = 'Continue'
+        $tag = "${{ github.ref_name }}"
+        $repo = "${{ github.repository }}"
+        $installer = Get-Item "installer\output\CorianderPlayer_*_Setup.exe" | Select-Object -First 1
+        if (-not $installer) {
+          Write-Host "ERROR: Installer not found" -ForegroundColor Red
+          exit 1
+        }
+        $notesFile = "RELEASE_NOTES_$tag.md"
+        gh release view $tag --repo $repo *> $null
+        if ($LASTEXITCODE -eq 0) {
+          gh release upload $tag $installer.FullName --repo $repo --clobber
+        } elseif (Test-Path $notesFile) {
+          gh release create $tag $installer.FullName --repo $repo --title "Coriander Player $tag" --notes-file $notesFile
+        } else {
+          gh release create $tag $installer.FullName --repo $repo --title "Coriander Player $tag" --generate-notes
+        }
+        if ($LASTEXITCODE -ne 0) {
+          Write-Host "ERROR: Failed to publish GitHub Release (exit $LASTEXITCODE)" -ForegroundColor Red
+          exit 1
+        }

@@ -2,7 +2,7 @@
 ; 使用 Inno Setup 6.x 编译: iscc CorianderPlayer.iss
 
 #define MyAppName "Coriander Player"
-#define MyAppVersion "1.5.2"
+#define MyAppVersion "1.5.3"
 #define MyAppPublisher "naruse-love"
 #define MyAppURL "https://github.com/naruse-love/player"
 #define MyAppExeName "coriander_player.exe"
