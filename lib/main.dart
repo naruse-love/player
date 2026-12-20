@@ -5,6 +5,7 @@ import 'package:coriander_player/app_settings.dart';
 import 'package:coriander_player/entry.dart';
 import 'package:coriander_player/hotkeys_helper.dart';
 import 'package:coriander_player/library/audio_library.dart';
+import 'package:coriander_player/library/online_music_service.dart';
 import 'package:coriander_player/play_service/play_service.dart';
 import 'package:coriander_player/play_service/statistics_service.dart';
 import 'package:coriander_player/src/rust/api/logger.dart';
@@ -81,6 +82,9 @@ Future<void> main() async {
   if (!welcome) {
     await AudioLibrary.initFromIndex();
   }
+
+  // 预加载在线音乐本地缓存（后台静默检查远端更新）
+  await OnlineMusicService.instance.init();
 
   // 恢复上次退出时的播放列表和进度
   await PlayService.instance.restorePlaylist();

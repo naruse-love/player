@@ -3,6 +3,8 @@ import 'dart:io';
 
 import 'package:coriander_player/app_settings.dart';
 import 'package:coriander_player/library/audio_library.dart';
+import 'package:coriander_player/library/online_music_service.dart';
+import 'package:coriander_player/utils.dart';
 import 'package:flutter/foundation.dart';
 
 /// 单次播放记录
@@ -13,16 +15,22 @@ class PlayRecord {
   /// 本次实际听了多少秒
   final int listenedSeconds;
 
+  /// 是否超过曲目时长一半（计为一次完整播放）；
+  /// 旧版本历史记录无此字段时为 null，查询时按曲目时长推断。
+  final bool? isComplete;
+
   PlayRecord({
     required this.path,
     required this.playedAt,
     this.listenedSeconds = 0,
+    this.isComplete,
   });
 
   Map<String, dynamic> toMap() => {
         "path": path,
         "played_at": playedAt.millisecondsSinceEpoch ~/ 1000,
         "listened_secs": listenedSeconds,
+        if (isComplete != null) "is_complete": isComplete,
       };
 
   factory PlayRecord.fromMap(Map map) => PlayRecord(
@@ -30,6 +38,7 @@ class PlayRecord {
         playedAt:
             DateTime.fromMillisecondsSinceEpoch((map["played_at"] as int) * 1000),
         listenedSeconds: map["listened_secs"] ?? 0,
+        isComplete: map["is_complete"] as bool?,
       );
 }
 
@@ -83,8 +92,16 @@ class StatisticsService extends ChangeNotifier {
     return _instance!;
   }
 
+  /// 单首歌曲保留的最大播放历史条数
+  static const int maxHistoryPerTrack = 5000;
+
   /// path -> AudioStatistics
   final Map<String, AudioStatistics> _stats = {};
+
+  /// 串行落盘状态
+  bool _isSaving = false;
+  bool _pendingSave = false;
+  Future<void>? _activeSave;
 
   /// 所有播放记录（按时间降序）
   List<PlayRecord> get allRecords {
@@ -121,6 +138,16 @@ class StatisticsService extends ChangeNotifier {
   int getPlayCount(String path) => _stats[path]?.playCount ?? 0;
   int getListeningTime(String path) => _stats[path]?.totalListeningTime ?? 0;
 
+  /// 判断一条记录是否计为一次完整播放（播放时长大于曲目一半）
+  bool isCompletePlay(PlayRecord record) {
+    if (record.isComplete != null) return record.isComplete!;
+    final audio = findAudioByPath(record.path);
+    if (audio != null && audio.duration > 0) {
+      return record.listenedSeconds > audio.duration / 2;
+    }
+    return true;
+  }
+
   /// 增加播放次数并记录
   void incrementPlayCount(String path, {int listenedSeconds = 0}) {
     final now = DateTime.now();
@@ -134,19 +161,20 @@ class StatisticsService extends ChangeNotifier {
         path: path,
         playedAt: now,
         listenedSeconds: listenedSeconds,
+        isComplete: true,
       ));
     }
 
-    if (stat.playHistory.length > 200) {
+    if (stat.playHistory.length > maxHistoryPerTrack) {
       stat.playHistory =
-          stat.playHistory.sublist(stat.playHistory.length - 200);
+          stat.playHistory.sublist(stat.playHistory.length - maxHistoryPerTrack);
     }
 
     notifyListeners();
     _save();
   }
 
-  /// 记录一次未达半程的部分收听（只增时长，不增播放次数）
+  /// 记录一次未超过半程的部分收听（只增时长，不增播放次数）
   void recordPartialListen(String path, {int listenedSeconds = 0}) {
     if (listenedSeconds <= 0) return;
     final now = DateTime.now();
@@ -158,11 +186,12 @@ class StatisticsService extends ChangeNotifier {
       path: path,
       playedAt: now,
       listenedSeconds: listenedSeconds,
+      isComplete: false,
     ));
 
-    if (stat.playHistory.length > 200) {
+    if (stat.playHistory.length > maxHistoryPerTrack) {
       stat.playHistory =
-          stat.playHistory.sublist(stat.playHistory.length - 200);
+          stat.playHistory.sublist(stat.playHistory.length - maxHistoryPerTrack);
     }
 
     notifyListeners();
@@ -171,16 +200,24 @@ class StatisticsService extends ChangeNotifier {
 
   // ─── 日期范围查询 ───────────────────────────────────────
 
+  /// 查询闭区间 [start, end] 内的播放记录
   List<PlayRecord> queryByDateRange(DateTime start, DateTime end) {
     return allRecords.where((r) {
-      return r.playedAt.isAfter(start) && !r.playedAt.isAfter(end);
+      return !r.playedAt.isBefore(start) && !r.playedAt.isAfter(end);
+    }).toList();
+  }
+
+  /// 查询半开区间 [start, endExclusive) 内的播放记录
+  List<PlayRecord> queryByHalfOpenRange(DateTime start, DateTime endExclusive) {
+    return allRecords.where((r) {
+      return !r.playedAt.isBefore(start) && r.playedAt.isBefore(endExclusive);
     }).toList();
   }
 
   List<PlayRecord> queryByDate(DateTime date) {
     final dayStart = DateTime(date.year, date.month, date.day);
     final dayEnd = dayStart.add(const Duration(days: 1));
-    return queryByDateRange(dayStart, dayEnd);
+    return queryByHalfOpenRange(dayStart, dayEnd);
   }
 
   /// 获取按天分组的播放记录（日期降序）
@@ -198,10 +235,11 @@ class StatisticsService extends ChangeNotifier {
     return sortedMap;
   }
 
-  /// 获取指定日期范围内的播放次数统计
+  /// 获取指定日期范围内的完整播放次数统计（仅计超过曲目一半的记录）
   Map<String, int> getCountByDateRange(DateTime start, DateTime end) {
     final map = <String, int>{};
     for (var record in queryByDateRange(start, end)) {
+      if (!isCompletePlay(record)) continue;
       map[record.path] = (map[record.path] ?? 0) + 1;
     }
     return map;
@@ -254,29 +292,79 @@ class StatisticsService extends ChangeNotifier {
       for (var entry in data.entries) {
         _stats[entry.key] = AudioStatistics.fromMap(entry.value);
       }
-    } catch (err) {
-      // ignore corrupted file
+    } catch (err, trace) {
+      LOGGER.e("[statistics] load failed: $err", stackTrace: trace);
+      try {
+        final backup = File(
+          "$supportPath\\statistics.corrupt.${DateTime.now().millisecondsSinceEpoch}.json",
+        );
+        await file.copy(backup.path);
+      } catch (copyErr, copyTrace) {
+        LOGGER.e(
+          "[statistics] backup corrupt file failed: $copyErr",
+          stackTrace: copyTrace,
+        );
+      }
     }
   }
 
-  void _save() => _saveAsync();
+  void _save() {
+    _pendingSave = true;
+    if (_isSaving) return;
+    _activeSave = _drainSaveQueue();
+  }
 
-  Future<void> _saveAsync() async {
+  /// 等待所有挂起的统计写入完成（用于退出应用前落盘）
+  Future<void> flush() async {
+    while (_activeSave != null) {
+      await _activeSave;
+    }
+    if (_pendingSave) {
+      _activeSave = _drainSaveQueue();
+      await _activeSave;
+    }
+  }
+
+  Future<void> _drainSaveQueue() async {
+    _isSaving = true;
+    try {
+      while (_pendingSave) {
+        _pendingSave = false;
+        await _writeAtomically();
+      }
+    } finally {
+      _isSaving = false;
+      _activeSave = null;
+    }
+  }
+
+  Future<void> _writeAtomically() async {
     try {
       final supportPath = (await getAppDataDir()).path;
+      final dir = Directory(supportPath);
+      if (!await dir.exists()) {
+        await dir.create(recursive: true);
+      }
       final file = File("$supportPath\\statistics.json");
+      final tmpFile = File("$supportPath\\statistics.json.tmp");
       final Map<String, dynamic> data = {};
       for (var entry in _stats.entries) {
         data[entry.key] = entry.value.toMap();
       }
-      await file.writeAsString(json.encode(data));
-    } catch (_) {}
+      await tmpFile.writeAsString(json.encode(data), flush: true);
+      await tmpFile.rename(file.path);
+    } catch (err, trace) {
+      LOGGER.e("[statistics] save failed: $err", stackTrace: trace);
+    }
   }
 
   // ─── 工具 ─────────────────────────────────────────────
 
   static Audio? findAudioByPath(String path) {
     for (var audio in AudioLibrary.instance.audioCollection) {
+      if (audio.path == path) return audio;
+    }
+    for (var audio in OnlineMusicService.instance.allTracks) {
       if (audio.path == path) return audio;
     }
     return null;

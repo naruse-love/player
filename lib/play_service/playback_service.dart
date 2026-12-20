@@ -70,16 +70,22 @@ class PlaybackService extends ChangeNotifier {
 
       if (nowPlaying == null) return;
 
-      // 连续跟踪实际收听时长（逐帧累加位置增量）
-      if (progress > _maxTrackedPosition) {
-        _listenedThisSession += progress - _maxTrackedPosition;
-        _maxTrackedPosition = progress;
+      // 仅在播放中且进度值合法时累加实际播放增量（过滤快进/异常跳变）
+      if (playerState == PlayerState.playing &&
+          _player.length > 0 &&
+          progress >= 0 &&
+          progress <= _player.length + 1) {
+        final delta = progress - _lastTrackedPosition;
+        if (delta > 0 && delta <= 1.0) {
+          _listenedThisSession += delta;
+        }
+        _lastTrackedPosition = progress;
       }
 
-      // 播放进度过半时标记：基于实际收听时长而非进度位置，
-      // 避免用户拖动进度条跳过内容后被误判为"播放过半"
+      // 播放时长严格大于曲目一半时标记为完整播放：
+      // 基于实际累积收听时长而非当前进度位置，避免快进跳过被误判
       if (_player.length > 0 &&
-          _listenedThisSession >= _player.length / 2 &&
+          _listenedThisSession > _player.length / 2 &&
           !_hasIncrementedForCurrentSong) {
         _hasIncrementedForCurrentSong = true;
       }
@@ -97,21 +103,21 @@ class PlaybackService extends ChangeNotifier {
   bool _hasIncrementedForCurrentSong = false;
 
   /// 连续听歌时长跟踪
-  /// 当前会话中到达的最大进度位置（秒）
-  double _maxTrackedPosition = 0;
+  /// 上一帧播放位置（秒），用于计算实际播放增量
+  double _lastTrackedPosition = 0;
   /// 当前歌曲已积累的收听秒数（浮点精确）
   double _listenedThisSession = 0;
 
   /// 结束当前播放会话，将实际收听时长写入统计
   /// [incrementCount] 是否同时增加播放次数
   void _finalizePlaySession({bool incrementCount = false}) {
-    if (nowPlaying == null || nowPlaying!.isRemote || _listenedThisSession < 1) return;
+    if (nowPlaying == null || _listenedThisSession < 1) return;
     final secs = _listenedThisSession.round();
     if (incrementCount) {
       StatisticsService.instance
           .incrementPlayCount(nowPlaying!.path, listenedSeconds: secs);
     } else {
-      // 未达半程但确实听了，单独记录收听时长
+      // 未超过半程但确实听了，单独记录收听时长
       StatisticsService.instance
           .recordPartialListen(nowPlaying!.path, listenedSeconds: secs);
     }
@@ -176,7 +182,7 @@ class PlaybackService extends ChangeNotifier {
       _playlistIndex = audioIndex;
       nowPlaying = playlist[audioIndex];
       _hasIncrementedForCurrentSong = false;
-      _maxTrackedPosition = 0;
+      _lastTrackedPosition = 0;
       _listenedThisSession = 0;
       if (nowPlaying!.isRemote) {
         _player.setSourceFromUrl(nowPlaying!.path);
@@ -279,7 +285,7 @@ class PlaybackService extends ChangeNotifier {
       _finalizePlaySession(incrementCount: _hasIncrementedForCurrentSong);
       _hasIncrementedForCurrentSong = false;
       _listenedThisSession = 0;
-      _maxTrackedPosition = 0;
+      _lastTrackedPosition = 0;
     }
   }
 
@@ -366,10 +372,18 @@ class PlaybackService extends ChangeNotifier {
   void playAgain() => _nextAudio_singleLoop();
 
   void seek(double position) {
-    // 向前拖动时，跳过的区间不应计入收听时长
-    if (position > _maxTrackedPosition) {
-      _maxTrackedPosition = position;
+    final prevPosition = _lastTrackedPosition;
+    // 大幅拖回开头重听整首时，先结算上一遍并开始新会话
+    if (nowPlaying != null &&
+        _listenedThisSession >= 1 &&
+        position <= 5.0 &&
+        prevPosition > position + 5.0) {
+      _finalizePlaySession(incrementCount: _hasIncrementedForCurrentSong);
+      _hasIncrementedForCurrentSong = false;
+      _listenedThisSession = 0;
     }
+    // 无论是向前还是向后拖动，都将锚点重置到目标位置，跳过区间不计入时长
+    _lastTrackedPosition = position;
     _player.seek(position);
     playService.lyricService.findCurrLyricLine();
   }
@@ -449,7 +463,7 @@ class PlaybackService extends ChangeNotifier {
       // 恢复到上次的进度位置
       if (savedPosition > 0) {
         _player.seek(savedPosition.toDouble());
-        _maxTrackedPosition = savedPosition.toDouble();
+        _lastTrackedPosition = savedPosition.toDouble();
       }
 
       return true;
@@ -476,6 +490,7 @@ class PlaybackService extends ChangeNotifier {
       setVolumeDsp(AppPreference.instance.playbackPref.volumeDsp);
       if (currentPosition != null) {
         _player.seek(currentPosition);
+        _lastTrackedPosition = currentPosition;
       }
       if (wasPlaying == true) {
         _player.start();

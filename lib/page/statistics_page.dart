@@ -1,4 +1,7 @@
+import 'dart:math' as math;
+
 import 'package:coriander_player/app_paths.dart' as app_paths;
+import 'package:coriander_player/library/online_music_service.dart';
 import 'package:coriander_player/page/page_scaffold.dart';
 import 'package:coriander_player/play_service/statistics_service.dart';
 import 'package:flutter/material.dart';
@@ -31,16 +34,22 @@ class _StatisticsPageState extends State<StatisticsPage> {
   DateRangePreset _selectedPreset = DateRangePreset.today;
   DateTime? _customStart;
   DateTime? _customEnd;
+  int? _selectedBinIndex;
 
   @override
   void initState() {
     super.initState();
     StatisticsService.instance.addListener(_onStatsChanged);
+    OnlineMusicService.instance.addListener(_onStatsChanged);
+    if (!OnlineMusicService.instance.isReady) {
+      OnlineMusicService.instance.init();
+    }
   }
 
   @override
   void dispose() {
     StatisticsService.instance.removeListener(_onStatsChanged);
+    OnlineMusicService.instance.removeListener(_onStatsChanged);
     super.dispose();
   }
 
@@ -48,7 +57,7 @@ class _StatisticsPageState extends State<StatisticsPage> {
 
   // ─── 日期范围计算 ───────────────────────────────────
 
-  /// 时段开始（当天 00:00:00）
+  /// 时段开始（闭区间起点，当天 00:00:00）
   DateTime get _rangeStart {
     final now = DateTime.now();
     switch (_selectedPreset) {
@@ -66,31 +75,37 @@ class _StatisticsPageState extends State<StatisticsPage> {
       case DateRangePreset.allTime:
         return DateTime(2000);
       case DateRangePreset.custom:
-        return _customStart ?? DateTime(now.year, now.month, 1);
+        final start = _customStart ?? DateTime(now.year, now.month, 1);
+        return DateTime(start.year, start.month, start.day);
     }
   }
 
-  /// 时段结束（当天 23:59:59）
-  DateTime get _rangeEnd {
+  /// 时段结束（半开区间终点，不包含该时刻）
+  DateTime get _rangeEndExclusive {
     final now = DateTime.now();
     switch (_selectedPreset) {
       case DateRangePreset.today:
-        return DateTime(now.year, now.month, now.day, 23, 59, 59);
+        return DateTime(now.year, now.month, now.day + 1);
       case DateRangePreset.thisWeek:
-        // 周日 23:59:59
-        final sunday = now.add(Duration(days: 7 - now.weekday));
-        return DateTime(sunday.year, sunday.month, sunday.day, 23, 59, 59);
+        // 下周一 00:00:00
+        final nextMonday = now.add(Duration(days: 8 - now.weekday));
+        return DateTime(nextMonday.year, nextMonday.month, nextMonday.day);
       case DateRangePreset.thisMonth:
-        return DateTime(now.year, now.month + 1, 0, 23, 59, 59);
+        return DateTime(now.year, now.month + 1, 1);
       case DateRangePreset.lastMonth:
-        final firstOfThis = DateTime(now.year, now.month, 1);
-        return DateTime(firstOfThis.year, firstOfThis.month, 0, 23, 59, 59);
+        return DateTime(now.year, now.month, 1);
       case DateRangePreset.allTime:
-        return now;
+        return now.add(const Duration(seconds: 1));
       case DateRangePreset.custom:
         final end = _customEnd ?? now;
-        return DateTime(end.year, end.month, end.day, 23, 59, 59);
+        return DateTime(end.year, end.month, end.day + 1);
     }
+  }
+
+  static int _calendarDayDiff(DateTime start, DateTime endExclusive) {
+    final s = DateTime.utc(start.year, start.month, start.day);
+    final e = DateTime.utc(endExclusive.year, endExclusive.month, endExclusive.day);
+    return e.difference(s).inDays;
   }
 
   _ChartGranularity get _granularity {
@@ -105,7 +120,7 @@ class _StatisticsPageState extends State<StatisticsPage> {
       case DateRangePreset.allTime:
         return _ChartGranularity.monthly;
       case DateRangePreset.custom:
-        final days = _rangeEnd.difference(_rangeStart).inDays;
+        final days = _calendarDayDiff(_rangeStart, _rangeEndExclusive);
         if (days <= 1) return _ChartGranularity.hourly;
         if (days <= 31) return _ChartGranularity.daily;
         return _ChartGranularity.monthly;
@@ -141,70 +156,80 @@ class _StatisticsPageState extends State<StatisticsPage> {
         _selectedPreset = DateRangePreset.custom;
         _customStart = picked.start;
         _customEnd = picked.end;
+        _selectedBinIndex = null;
       });
     }
   }
 
   // ─── 直方图数据 ─────────────────────────────────────
 
-  List<_ChartBin> _buildChartData(StatisticsService stats) {
+  List<_ChartBin> _buildChartData(List<PlayRecord> records) {
     switch (_granularity) {
       case _ChartGranularity.hourly:
-        return _buildHourlyBins(stats);
+        return _buildHourlyBins(records);
       case _ChartGranularity.daily:
-        return _buildDailyBins(stats);
+        return _buildDailyBins(records);
       case _ChartGranularity.monthly:
-        return _buildMonthlyBins(stats);
+        return _buildMonthlyBins(records);
     }
   }
 
-  List<_ChartBin> _buildHourlyBins(StatisticsService stats) {
+  List<_ChartBin> _buildHourlyBins(List<PlayRecord> records) {
     final bins = <_ChartBin>[];
     final start = _rangeStart;
-    final end = _rangeEnd;
-    final records = stats.queryByDateRange(start, end);
+    final dateStr = StatisticsService.formatDateKey(start);
 
     for (var h = 0; h < 24; h++) {
       final hourStart = DateTime(start.year, start.month, start.day, h);
-      final hourEnd = DateTime(start.year, start.month, start.day, h, 59, 59);
+      final hourEnd = hourStart.add(const Duration(hours: 1));
       final secs = records
           .where((r) =>
-              !r.playedAt.isBefore(hourStart) && r.playedAt.isBefore(hourEnd.add(const Duration(seconds: 1))))
+              !r.playedAt.isBefore(hourStart) && r.playedAt.isBefore(hourEnd))
           .fold(0, (sum, r) => sum + r.listenedSeconds);
-      bins.add(_ChartBin(label: "${h.toString().padLeft(2, '0')}:00", minutes: secs / 60.0));
+      final hStr = h.toString().padLeft(2, '0');
+      final nextHStr = (h + 1).toString().padLeft(2, '0');
+      bins.add(_ChartBin(
+        label: "$hStr:00",
+        detailTitle: "$dateStr $hStr:00 - $nextHStr:00",
+        seconds: secs,
+        start: hourStart,
+        endExclusive: hourEnd,
+      ));
     }
     return bins;
   }
 
-  List<_ChartBin> _buildDailyBins(StatisticsService stats) {
+  List<_ChartBin> _buildDailyBins(List<PlayRecord> records) {
     final bins = <_ChartBin>[];
     final start = _rangeStart;
-    final end = _rangeEnd;
-    final records = stats.queryByDateRange(start, end);
-    final days = end.difference(start).inDays + 1;
+    final days = _calendarDayDiff(start, _rangeEndExclusive);
 
     for (var i = 0; i < days; i++) {
       final dayStart = DateTime(start.year, start.month, start.day + i);
-      final dayEnd = DateTime(start.year, start.month, start.day + i, 23, 59, 59);
+      final dayEnd = DateTime(start.year, start.month, start.day + i + 1);
       final secs = records
           .where((r) =>
-              !r.playedAt.isBefore(dayStart) && r.playedAt.isBefore(dayEnd.add(const Duration(seconds: 1))))
+              !r.playedAt.isBefore(dayStart) && r.playedAt.isBefore(dayEnd))
           .fold(0, (sum, r) => sum + r.listenedSeconds);
-      final label = "${dayStart.month}/${dayStart.day}";
-      bins.add(_ChartBin(label: label, minutes: secs / 60.0));
+      bins.add(_ChartBin(
+        label: "${dayStart.month}/${dayStart.day}",
+        detailTitle: StatisticsService.formatDateKey(dayStart),
+        seconds: secs,
+        start: dayStart,
+        endExclusive: dayEnd,
+      ));
     }
     return bins;
   }
 
-  List<_ChartBin> _buildMonthlyBins(StatisticsService stats) {
+  List<_ChartBin> _buildMonthlyBins(List<PlayRecord> records) {
     final bins = <_ChartBin>[];
-    final start = _rangeStart;
-    final records = stats.queryByDateRange(start, _rangeEnd);
 
-    // 按年份分组，取所有有数据的月份
+    // 按补零后的年月分组，避免字符串排序时 "2026-10" 排在 "2026-2" 前面
     final monthSet = <String>{};
     for (var r in records) {
-      monthSet.add("${r.playedAt.year}-${r.playedAt.month}");
+      monthSet.add(
+          "${r.playedAt.year}-${r.playedAt.month.toString().padLeft(2, '0')}");
     }
 
     if (monthSet.isEmpty) return [];
@@ -215,32 +240,88 @@ class _StatisticsPageState extends State<StatisticsPage> {
       final year = int.parse(parts[0]);
       final month = int.parse(parts[1]);
       final monthStart = DateTime(year, month, 1);
-      final monthEnd = DateTime(year, month + 1, 0, 23, 59, 59);
+      final monthEnd = DateTime(year, month + 1, 1);
       final secs = records
           .where((r) =>
-              !r.playedAt.isBefore(monthStart) && r.playedAt.isBefore(monthEnd.add(const Duration(seconds: 1))))
+              !r.playedAt.isBefore(monthStart) && r.playedAt.isBefore(monthEnd))
           .fold(0, (sum, r) => sum + r.listenedSeconds);
-      bins.add(_ChartBin(label: "${year}/${month.toString().padLeft(2, '0')}", minutes: secs / 60.0));
+      final mStr = month.toString().padLeft(2, '0');
+      bins.add(_ChartBin(
+        label: "$year/$mStr",
+        detailTitle: "$year年$month月",
+        seconds: secs,
+        start: monthStart,
+        endExclusive: monthEnd,
+      ));
     }
     return bins;
+  }
+
+  Map<String, List<PlayRecord>> _groupByDay(List<PlayRecord> records) {
+    final map = <String, List<PlayRecord>>{};
+    for (var r in records) {
+      final key = StatisticsService.formatDateKey(r.playedAt);
+      map.putIfAbsent(key, () => []).add(r);
+    }
+    final sortedKeys = map.keys.toList()..sort((a, b) => b.compareTo(a));
+    return {for (var k in sortedKeys) k: map[k]!};
+  }
+
+  void _onBarTap(int index) {
+    setState(() {
+      _selectedBinIndex = _selectedBinIndex == index ? null : index;
+    });
   }
 
   @override
   Widget build(BuildContext context) {
     final stats = StatisticsService.instance;
-    final records = stats.queryByDateRange(_rangeStart, _rangeEnd);
-    final grouped = stats.getGroupedByDay();
-    final topSongs = stats.getCountByDateRange(_rangeStart, _rangeEnd);
-    final topByListening = stats.getListeningTimeByDateRange(_rangeStart, _rangeEnd);
-    final chartBins = _buildChartData(stats);
+    final rangeRecords =
+        stats.queryByHalfOpenRange(_rangeStart, _rangeEndExclusive);
+    final chartBins = _buildChartData(rangeRecords);
+    final hasChartData = chartBins.any((b) => b.seconds > 0);
 
-    final totalPlays = records.length;
-    final uniqueSongs = topSongs.length;
-    final totalListening = stats.getTotalListeningTime(_rangeStart, _rangeEnd);
-    final top5 = topSongs.entries.toList()
+    final totalPlays = rangeRecords.where(stats.isCompletePlay).length;
+    final totalUniqueSongs = rangeRecords.map((r) => r.path).toSet().length;
+    final totalListening =
+        rangeRecords.fold(0, (sum, r) => sum + r.listenedSeconds);
+
+    final selectedBin = (hasChartData &&
+            _selectedBinIndex != null &&
+            _selectedBinIndex! >= 0 &&
+            _selectedBinIndex! < chartBins.length)
+        ? chartBins[_selectedBinIndex!]
+        : null;
+
+    // 选中某根柱子时，下方排行榜和详情联动过滤为对应时间段
+    final detailRecords = selectedBin == null
+        ? rangeRecords
+        : rangeRecords
+            .where((r) =>
+                !r.playedAt.isBefore(selectedBin.start) &&
+                r.playedAt.isBefore(selectedBin.endExclusive))
+            .toList();
+
+    final detailGrouped = _groupByDay(detailRecords);
+    final songCounts = <String, int>{};
+    final songListening = <String, int>{};
+    var detailPlays = 0;
+    var detailListening = 0;
+    for (var r in detailRecords) {
+      if (stats.isCompletePlay(r)) {
+        songCounts[r.path] = (songCounts[r.path] ?? 0) + 1;
+        detailPlays++;
+      }
+      songListening[r.path] = (songListening[r.path] ?? 0) + r.listenedSeconds;
+      detailListening += r.listenedSeconds;
+    }
+
+    final topSongs = songCounts.entries.toList()
       ..sort((a, b) => b.value.compareTo(a.value));
-    final top5Listening = topByListening.entries.toList()
+    final topListening = songListening.entries.toList()
       ..sort((a, b) => b.value.compareTo(a.value));
+
+    final detailScopeLabel = selectedBin?.detailTitle;
 
     return PageScaffold(
       title: "统计",
@@ -254,70 +335,152 @@ class _StatisticsPageState extends State<StatisticsPage> {
           _buildDateChips(context),
 
           // 摘要卡片
-          _buildSummaryCards(context, totalPlays, uniqueSongs, totalListening),
+          _buildSummaryCards(
+              context, totalPlays, totalUniqueSongs, totalListening),
 
           // 直方图
-          if (chartBins.isNotEmpty) ...[
+          if (hasChartData) ...[
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 24, 16, 4),
-              child: Text(
-                _chartTitle,
-                style: TextStyle(
-                  fontSize: 18,
-                  fontWeight: FontWeight.w600,
-                  color: Theme.of(context).colorScheme.primary,
-                ),
+              child: Row(
+                children: [
+                  Text(
+                    _chartTitle,
+                    style: TextStyle(
+                      fontSize: 18,
+                      fontWeight: FontWeight.w600,
+                      color: Theme.of(context).colorScheme.primary,
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Text(
+                    "点击柱条查看对应时段详情",
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
               ),
             ),
-            _PlayChart(bins: chartBins),
+            _PlayChart(
+              bins: chartBins,
+              selectedIndex: selectedBin == null ? null : _selectedBinIndex,
+              onBarTap: _onBarTap,
+            ),
           ],
 
+          // 当前选中时段提示条
+          if (selectedBin != null)
+            _buildSelectedBinBanner(
+              context,
+              bin: selectedBin,
+              playCount: detailPlays,
+              uniqueSongs: songListening.length,
+              totalSeconds: detailListening,
+            ),
+
           // 时段内 Top 歌曲
-          if (top5.isNotEmpty) ...[
-            const _SectionHeader(title: "本时段热门"),
-            ...top5.take(10).map((entry) => _StatTile(
-                  path: entry.key,
-                  playCount: entry.value,
-                  rank: top5.indexOf(entry) + 1,
-                )),
+          if (topSongs.isNotEmpty) ...[
+            _SectionHeader(
+              title: detailScopeLabel == null
+                  ? "本时段热门"
+                  : "$detailScopeLabel 热门",
+            ),
+            for (var i = 0; i < math.min(10, topSongs.length); i++)
+              _StatTile(
+                path: topSongs[i].key,
+                playCount: topSongs[i].value,
+                rank: i + 1,
+              ),
           ],
 
           // 最多收听
-          if (top5Listening.isNotEmpty) ...[
-            const _SectionHeader(title: "最多收听"),
-            ...top5Listening.take(10).map((entry) => _ListeningTile(
-                  path: entry.key,
-                  totalSeconds: entry.value,
-                  rank: top5Listening.indexOf(entry) + 1,
-                )),
+          if (topListening.isNotEmpty) ...[
+            _SectionHeader(
+              title: detailScopeLabel == null
+                  ? "最多收听"
+                  : "$detailScopeLabel 最多收听",
+            ),
+            for (var i = 0; i < math.min(10, topListening.length); i++)
+              _ListeningTile(
+                path: topListening[i].key,
+                totalSeconds: topListening[i].value,
+                rank: i + 1,
+              ),
           ],
 
           const SizedBox(height: 16),
 
-          // 每日详情
-          const _SectionHeader(title: "每日播放详情"),
-          if (records.isEmpty)
-            const Padding(
-              padding: EdgeInsets.symmetric(horizontal: 16, vertical: 32),
+          // 播放详情（先按范围过滤再分组，避免历史日期被提前截断）
+          _SectionHeader(
+            title: detailScopeLabel == null
+                ? "每日播放详情"
+                : "$detailScopeLabel 播放详情",
+          ),
+          if (detailRecords.isEmpty)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 32),
               child: Center(
-                child: Text("该时段没有播放记录",
-                    style: TextStyle(color: Colors.grey)),
+                child: Text(
+                  detailScopeLabel == null
+                      ? "该时段没有播放记录"
+                      : "$detailScopeLabel 没有播放记录",
+                  style: const TextStyle(color: Colors.grey),
+                ),
               ),
             )
           else
-            ...grouped.entries.take(60).map((dayEntry) {
-              final dayRecords = dayEntry.value.where((r) {
-                return r.playedAt.isAfter(_rangeStart) &&
-                    r.playedAt.isBefore(_rangeEnd.add(const Duration(seconds: 1)));
-              }).toList();
-              if (dayRecords.isEmpty) return const SizedBox.shrink();
-
-              return _DayGroup(
+            for (var dayEntry in detailGrouped.entries)
+              _DayGroup(
                 dateKey: dayEntry.key,
-                records: dayRecords,
-              );
-            }),
+                records: dayEntry.value,
+              ),
         ],
+      ),
+    );
+  }
+
+  Widget _buildSelectedBinBanner(
+    BuildContext context, {
+    required _ChartBin bin,
+    required int playCount,
+    required int uniqueSongs,
+    required int totalSeconds,
+  }) {
+    final scheme = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        decoration: BoxDecoration(
+          color: scheme.primaryContainer.withValues(alpha: 0.45),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(
+            color: scheme.primary.withValues(alpha: 0.25),
+          ),
+        ),
+        child: Row(
+          children: [
+            Icon(Icons.filter_alt_outlined, size: 18, color: scheme.primary),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                "已选时段：${bin.detailTitle}  ·  $playCount 次  ·  $uniqueSongs 首  ·  ${StatisticsService.formatDuration(totalSeconds)}",
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w500,
+                  color: scheme.onSurface,
+                ),
+              ),
+            ),
+            TextButton.icon(
+              onPressed: () => setState(() => _selectedBinIndex = null),
+              icon: const Icon(Icons.close, size: 16),
+              label: const Text("显示全部"),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -334,6 +497,7 @@ class _StatisticsPageState extends State<StatisticsPage> {
             _selectedPreset = preset;
             _customStart = null;
             _customEnd = null;
+            _selectedBinIndex = null;
           });
         }
       },
@@ -450,198 +614,333 @@ class _StatisticsPageState extends State<StatisticsPage> {
 
 class _ChartBin {
   final String label;
-  /// 该时段内的听歌时长（分钟）
-  final double minutes;
-  _ChartBin({required this.label, required this.minutes});
+  final String detailTitle;
+  /// 该时段内的听歌时长（秒）
+  final int seconds;
+  final DateTime start;
+  final DateTime endExclusive;
+
+  const _ChartBin({
+    required this.label,
+    required this.detailTitle,
+    required this.seconds,
+    required this.start,
+    required this.endExclusive,
+  });
+
+  /// 格式化秒数为简洁文本（先按整数分钟/秒进位，避免出现 1h60m 或 60s）
+  static String formatSeconds(int totalSeconds) {
+    if (totalSeconds < 60) return '${totalSeconds}s';
+    final totalMinutes = (totalSeconds / 60).round();
+    if (totalMinutes < 60) return '${totalMinutes}min';
+    final h = totalMinutes ~/ 60;
+    final m = totalMinutes % 60;
+    return m == 0 ? '${h}h' : '${h}h${m}m';
+  }
 }
 
 class _PlayChart extends StatelessWidget {
   final List<_ChartBin> bins;
-  const _PlayChart({required this.bins});
+  final int? selectedIndex;
+  final ValueChanged<int> onBarTap;
+
+  const _PlayChart({
+    required this.bins,
+    required this.selectedIndex,
+    required this.onBarTap,
+  });
+
+  static const double _chartTop = 26.0;
+  static const double _chartHeight = 144.0;
+  static const double _labelHeight = 26.0;
+  static const double _totalHeight = _chartTop + _chartHeight + _labelHeight;
+  static const double _yAxisWidth = 52.0;
+  static const double _slotWidth = 42.0;
+  static const double _barWidth = 30.0;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final maxMinutes = bins.fold(0.0, (p, b) => b.minutes > p ? b.minutes : p);
-    if (maxMinutes == 0) return const SizedBox.shrink();
+    final maxSeconds =
+        bins.fold(0, (prev, b) => b.seconds > prev ? b.seconds : prev);
+    if (maxSeconds == 0) return const SizedBox.shrink();
 
-    const barWidth = 32.0;
-    const barGap = 6.0;
-    final chartWidth = bins.length * (barWidth + barGap) + 32;
+    final gridColor = scheme.onSurfaceVariant.withValues(alpha: 0.16);
+    final axisStyle = TextStyle(
+      color: scheme.onSurfaceVariant,
+      fontSize: 10,
+    );
 
-    return SizedBox(
-      height: 200,
-      child: SingleChildScrollView(
-        scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.symmetric(horizontal: 16),
-        child: SizedBox(
-          width: chartWidth,
-          child: CustomPaint(
-            painter: _ChartPainter(
-              bins: bins,
-              maxMinutes: maxMinutes,
-              barWidth: barWidth,
-              barGap: barGap,
-              color: scheme.primary,
-              surfaceColor: scheme.surfaceContainerLow,
-              onSurfaceVariant: scheme.onSurfaceVariant,
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16),
+      child: SizedBox(
+        height: _totalHeight,
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            // 固定左侧 Y 轴，避免滚动时消失或压住第一根柱子
+            SizedBox(
+              width: _yAxisWidth,
+              height: _totalHeight,
+              child: Stack(
+                children: [
+                  for (var i = 0; i <= 4; i++)
+                    Positioned(
+                      left: 0,
+                      right: 6,
+                      top: _chartTop + _chartHeight * i / 4 - 7,
+                      height: 14,
+                      child: Align(
+                        alignment: Alignment.centerRight,
+                        child: Text(
+                          _ChartBin.formatSeconds(
+                            (maxSeconds * (4 - i) / 4).round(),
+                          ),
+                          maxLines: 1,
+                          softWrap: false,
+                          overflow: TextOverflow.visible,
+                          style: i == 0
+                              ? axisStyle.copyWith(fontWeight: FontWeight.w600)
+                              : axisStyle,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
             ),
-          ),
+            // 右侧可横向滚动柱状图区域
+            Expanded(
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  const sidePad = 6.0;
+                  final contentWidth = bins.length * _slotWidth + sidePad * 2;
+                  final chartWidth = math.max(constraints.maxWidth, contentWidth);
+                  return SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: SizedBox(
+                      width: chartWidth,
+                      height: _totalHeight,
+                      child: Stack(
+                        children: [
+                          // 横向参考线
+                          for (var i = 0; i <= 4; i++)
+                            Positioned(
+                              left: 0,
+                              right: 0,
+                              top: _chartTop + _chartHeight * i / 4,
+                              child: Container(
+                                height: 0.5,
+                                color: gridColor,
+                              ),
+                            ),
+                          // 柱列
+                          Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: sidePad),
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.end,
+                              children: [
+                                for (var i = 0; i < bins.length; i++)
+                                  _ChartBarColumn(
+                                    bin: bins[i],
+                                    maxSeconds: maxSeconds,
+                                    slotWidth: _slotWidth,
+                                    barWidth: _barWidth,
+                                    chartTop: _chartTop,
+                                    chartHeight: _chartHeight,
+                                    labelHeight: _labelHeight,
+                                    isSelected: selectedIndex == i,
+                                    hasSelection: selectedIndex != null,
+                                    onTap: () => onBarTap(i),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ],
         ),
       ),
     );
   }
 }
 
-class _ChartPainter extends CustomPainter {
-  final List<_ChartBin> bins;
-  final double maxMinutes;
+class _ChartBarColumn extends StatefulWidget {
+  final _ChartBin bin;
+  final int maxSeconds;
+  final double slotWidth;
   final double barWidth;
-  final double barGap;
-  final Color color;
-  final Color surfaceColor;
-  final Color onSurfaceVariant;
+  final double chartTop;
+  final double chartHeight;
+  final double labelHeight;
+  final bool isSelected;
+  final bool hasSelection;
+  final VoidCallback onTap;
 
-  _ChartPainter({
-    required this.bins,
-    required this.maxMinutes,
+  const _ChartBarColumn({
+    required this.bin,
+    required this.maxSeconds,
+    required this.slotWidth,
     required this.barWidth,
-    required this.barGap,
-    required this.color,
-    required this.surfaceColor,
-    required this.onSurfaceVariant,
+    required this.chartTop,
+    required this.chartHeight,
+    required this.labelHeight,
+    required this.isSelected,
+    required this.hasSelection,
+    required this.onTap,
   });
 
-  /// 格式化分钟数为简洁文本
-  static String _formatMin(double minutes) {
-    if (minutes >= 60) {
-      final h = minutes ~/ 60;
-      final m = (minutes % 60).round();
-      return m == 0 ? '${h}h' : '${h}h${m}m';
-    }
-    if (minutes >= 1) return '${minutes.round()}min';
-    return '${(minutes * 60).round()}s';
-  }
+  @override
+  State<_ChartBarColumn> createState() => _ChartBarColumnState();
+}
+
+class _ChartBarColumnState extends State<_ChartBarColumn> {
+  bool _hovered = false;
 
   @override
-  void paint(Canvas canvas, Size size) {
-    final chartTop = 30.0;
-    const labelHeight = 20.0;
-    final chartBottom = size.height - labelHeight;
-    final chartHeight = chartBottom - chartTop;
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final bin = widget.bin;
+    final totalHeight =
+        widget.chartTop + widget.chartHeight + widget.labelHeight;
+    final barHeight = bin.seconds <= 0
+        ? 0.0
+        : math.max(3.0, widget.chartHeight * bin.seconds / widget.maxSeconds);
 
-    final barPaint = Paint()
-      ..color = color
-      ..style = PaintingStyle.fill;
+    final Color barColor;
+    if (widget.isSelected) {
+      barColor = scheme.primary;
+    } else if (widget.hasSelection) {
+      barColor = scheme.primary.withValues(alpha: _hovered ? 0.72 : 0.42);
+    } else {
+      barColor = scheme.primary.withValues(alpha: _hovered ? 0.85 : 1.0);
+    }
 
-    final bgPaint = Paint()
-      ..color = surfaceColor
-      ..style = PaintingStyle.fill;
+    final slotHighlight = widget.isSelected
+        ? scheme.primaryContainer.withValues(alpha: 0.45)
+        : _hovered
+            ? scheme.surfaceContainerHigh.withValues(alpha: 0.65)
+            : Colors.transparent;
 
-    final textStyle = TextStyle(
-      color: onSurfaceVariant,
-      fontSize: 9,
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: Tooltip(
+        message: bin.seconds > 0
+            ? "${bin.detailTitle}\n${StatisticsService.formatDuration(bin.seconds)}"
+            : "${bin.detailTitle}\n无播放记录",
+        waitDuration: const Duration(milliseconds: 300),
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: widget.onTap,
+          child: Container(
+            width: widget.slotWidth,
+            height: totalHeight,
+            decoration: BoxDecoration(
+              color: slotHighlight,
+              borderRadius: BorderRadius.circular(6),
+            ),
+            child: Stack(
+              clipBehavior: Clip.none,
+              alignment: Alignment.bottomCenter,
+              children: [
+                // 零值槽背景
+                if (bin.seconds == 0)
+                  Positioned(
+                    top: widget.chartTop,
+                    height: widget.chartHeight,
+                    width: widget.barWidth,
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: widget.isSelected
+                            ? scheme.primary.withValues(alpha: 0.14)
+                            : scheme.surfaceContainerLow,
+                        borderRadius: BorderRadius.circular(4),
+                        border: widget.isSelected
+                            ? Border.all(
+                                color: scheme.primary.withValues(alpha: 0.5),
+                                width: 1,
+                              )
+                            : null,
+                      ),
+                    ),
+                  ),
+                // 柱体
+                if (bin.seconds > 0)
+                  Positioned(
+                    bottom: widget.labelHeight,
+                    height: barHeight,
+                    width: widget.barWidth,
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: barColor,
+                        borderRadius: BorderRadius.circular(4),
+                        border: widget.isSelected
+                            ? Border.all(
+                                color: scheme.onPrimary.withValues(alpha: 0.7),
+                                width: 1,
+                              )
+                            : null,
+                      ),
+                    ),
+                  ),
+                // 柱顶数值标签
+                if (bin.seconds > 0)
+                  Positioned(
+                    bottom: widget.labelHeight + barHeight + 3,
+                    left: -6,
+                    right: -6,
+                    child: Text(
+                      _ChartBin.formatSeconds(bin.seconds),
+                      textAlign: TextAlign.center,
+                      maxLines: 1,
+                      softWrap: false,
+                      overflow: TextOverflow.visible,
+                      style: TextStyle(
+                        color: widget.isSelected || !widget.hasSelection
+                            ? scheme.primary
+                            : scheme.primary.withValues(alpha: 0.65),
+                        fontSize: 9.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                // 底部 X 轴标签
+                Positioned(
+                  bottom: 0,
+                  height: widget.labelHeight,
+                  left: 0,
+                  right: 0,
+                  child: Center(
+                    child: Text(
+                      bin.label,
+                      maxLines: 1,
+                      softWrap: false,
+                      overflow: TextOverflow.visible,
+                      style: TextStyle(
+                        color: widget.isSelected
+                            ? scheme.primary
+                            : scheme.onSurfaceVariant,
+                        fontSize: 9.5,
+                        fontWeight: widget.isSelected
+                            ? FontWeight.w700
+                            : FontWeight.normal,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
     );
-    final boldTextStyle = TextStyle(
-      color: onSurfaceVariant,
-      fontSize: 9,
-      fontWeight: FontWeight.w600,
-    );
-
-    // ── Y 轴标注（最大值） ──
-    if (maxMinutes > 0) {
-      final maxLabel = TextPainter(
-        text: TextSpan(text: _formatMin(maxMinutes), style: boldTextStyle),
-        textDirection: TextDirection.ltr,
-      )..layout();
-      maxLabel.paint(
-        canvas,
-        Offset(size.width - maxLabel.width - 4, chartTop - maxLabel.height / 2),
-      );
-    }
-
-    // ── 横格线 ──
-    final gridPaint = Paint()
-      ..color = onSurfaceVariant.withValues(alpha: 0.15)
-      ..strokeWidth = 0.5;
-
-    for (var i = 0; i <= 4; i++) {
-      final y = chartTop + chartHeight * i / 4;
-      canvas.drawLine(Offset(0, y), Offset(size.width, y), gridPaint);
-      // Y 轴刻度标签
-      if (i > 0 && maxMinutes > 0) {
-        final val = maxMinutes * (4 - i) / 4;
-        if (val > 0) {
-          final gridLabel = TextPainter(
-            text: TextSpan(text: _formatMin(val), style: textStyle),
-            textDirection: TextDirection.ltr,
-          )..layout();
-          gridLabel.paint(canvas, Offset(2, y - gridLabel.height / 2));
-        }
-      }
-    }
-
-    // ── 柱子 ──
-    for (var i = 0; i < bins.length; i++) {
-      final bin = bins[i];
-      final x = 16.0 + i * (barWidth + barGap);
-
-      // 零值背景
-      if (bin.minutes == 0) {
-        canvas.drawRRect(
-          RRect.fromRectAndRadius(
-            Rect.fromLTWH(x, chartTop, barWidth, chartHeight),
-            const Radius.circular(3),
-          ),
-          bgPaint,
-        );
-      }
-
-      // 柱体
-      if (maxMinutes > 0 && bin.minutes > 0) {
-        final barHeight = chartHeight * bin.minutes / maxMinutes;
-        final barTop = chartBottom - barHeight;
-        canvas.drawRRect(
-          RRect.fromRectAndRadius(
-            Rect.fromLTWH(x, barTop, barWidth, barHeight),
-            const Radius.circular(3),
-          ),
-          barPaint,
-        );
-
-        // 数值标签（柱体上方）
-        final valueLabel = TextPainter(
-          text: TextSpan(text: _formatMin(bin.minutes), style: boldTextStyle.copyWith(
-            color: color,
-            fontSize: 10,
-          )),
-          textDirection: TextDirection.ltr,
-        )..layout();
-        valueLabel.paint(
-          canvas,
-          Offset(
-            x + barWidth / 2 - valueLabel.width / 2,
-            barTop - valueLabel.height - 2,
-          ),
-        );
-      }
-
-      // 底部 X 轴标签
-      final label = bin.label;
-      final xLabel = TextPainter(
-        text: TextSpan(text: label, style: textStyle),
-        textDirection: TextDirection.ltr,
-      )..layout(maxWidth: barWidth + 8);
-      xLabel.paint(
-        canvas,
-        Offset(x + barWidth / 2 - xLabel.width / 2, chartBottom + 2),
-      );
-    }
   }
-
-  @override
-  bool shouldRepaint(covariant _ChartPainter oldDelegate) =>
-      bins != oldDelegate.bins || maxMinutes != oldDelegate.maxMinutes;
 }
 
 // ═══════════════════════════════════════════════════════
@@ -699,6 +998,18 @@ class _SummaryCard extends StatelessWidget {
 // 每日播放分组
 // ═══════════════════════════════════════════════════════
 
+String _fallbackAudioTitle(String path) {
+  if (path.startsWith("http://") || path.startsWith("https://")) {
+    final segment = path.split("/").last.split("?").first;
+    try {
+      return Uri.decodeFull(segment);
+    } catch (_) {
+      return segment;
+    }
+  }
+  return path.split("\\").last;
+}
+
 class _DayGroup extends StatelessWidget {
   final String dateKey;
   final List<PlayRecord> records;
@@ -708,6 +1019,7 @@ class _DayGroup extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final stats = StatisticsService.instance;
     final dt = StatisticsService.parseDateKey(dateKey);
     final now = DateTime.now();
     final isToday = dt != null &&
@@ -715,9 +1027,13 @@ class _DayGroup extends StatelessWidget {
         dt.month == now.month &&
         dt.day == now.day;
 
-    final songCounts = <String, int>{};
+    final songRecords = <String, List<PlayRecord>>{};
+    var dayPlays = 0;
+    var daySeconds = 0;
     for (var r in records) {
-      songCounts[r.path] = (songCounts[r.path] ?? 0) + 1;
+      songRecords.putIfAbsent(r.path, () => []).add(r);
+      if (stats.isCompletePlay(r)) dayPlays++;
+      daySeconds += r.listenedSeconds;
     }
 
     return Column(
@@ -743,23 +1059,27 @@ class _DayGroup extends StatelessWidget {
                   borderRadius: BorderRadius.circular(10),
                 ),
                 child: Text(
-                  "${records.length} 次 · ${songCounts.length} 首",
+                  "$dayPlays 次 · ${songRecords.length} 首 · ${StatisticsService.formatDuration(daySeconds)}",
                   style: TextStyle(fontSize: 11, color: scheme.onSurfaceVariant),
                 ),
               ),
             ],
           ),
         ),
-        ...songCounts.entries.map((entry) {
-          final times = records
-              .where((r) => r.path == entry.key)
+        ...songRecords.entries.map((entry) {
+          final itemRecords = entry.value;
+          final playCount = itemRecords.where(stats.isCompletePlay).length;
+          final totalSeconds =
+              itemRecords.fold(0, (sum, r) => sum + r.listenedSeconds);
+          final times = itemRecords
               .map((r) =>
                   "${r.playedAt.hour.toString().padLeft(2, '0')}:${r.playedAt.minute.toString().padLeft(2, '0')}")
               .toList();
 
           return _DailySongTile(
             path: entry.key,
-            count: entry.value,
+            count: playCount,
+            totalSeconds: totalSeconds,
             times: times,
           );
         }),
@@ -771,17 +1091,21 @@ class _DayGroup extends StatelessWidget {
 class _DailySongTile extends StatelessWidget {
   final String path;
   final int count;
+  final int totalSeconds;
   final List<String> times;
 
   const _DailySongTile({
     required this.path,
     required this.count,
+    required this.totalSeconds,
     required this.times,
   });
 
   @override
   Widget build(BuildContext context) {
     final audio = StatisticsService.findAudioByPath(path);
+    final isRemote = audio?.isRemote ??
+        (path.startsWith("http://") || path.startsWith("https://"));
     final scheme = Theme.of(context).colorScheme;
 
     return ListTile(
@@ -793,29 +1117,49 @@ class _DailySongTile extends StatelessWidget {
             "$count",
             style: TextStyle(
               fontWeight: FontWeight.bold,
-              color: scheme.primary,
+              color: count > 0
+                  ? scheme.primary
+                  : scheme.onSurfaceVariant.withValues(alpha: 0.55),
               fontSize: 13,
             ),
           ),
         ),
       ),
       title: Text(
-        audio?.title ?? path.split("\\").last,
+        audio?.title ?? _fallbackAudioTitle(path),
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
         style: const TextStyle(fontSize: 14),
       ),
       subtitle: Row(
         children: [
-          if (audio != null)
+          if (isRemote) ...[
             Text(
-              audio.artist,
-              style: TextStyle(fontSize: 11, color: scheme.onSurfaceVariant),
+              "在线",
+              style: TextStyle(
+                fontSize: 10,
+                color: scheme.primary,
+                fontWeight: FontWeight.w600,
+              ),
             ),
-          if (audio != null && times.isNotEmpty) const SizedBox(width: 8),
+            const SizedBox(width: 6),
+          ],
+          if (audio != null) ...[
+            Flexible(
+              child: Text(
+                audio.artist,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 11, color: scheme.onSurfaceVariant),
+              ),
+            ),
+            const SizedBox(width: 8),
+          ],
           Expanded(
             child: Text(
-              times.join(" "),
+              count == 0
+                  ? "${times.join(" ")} · 未过半 (${StatisticsService.formatDuration(totalSeconds)})"
+                  : "${times.join(" ")} · ${StatisticsService.formatDuration(totalSeconds)}",
               style: TextStyle(fontSize: 11, color: scheme.onSurfaceVariant),
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
@@ -823,7 +1167,8 @@ class _DailySongTile extends StatelessWidget {
           ),
         ],
       ),
-      onTap: audio != null
+      // AudioDetailPage 仅支持本地曲库索引查询，在线曲目避免误跳空指针
+      onTap: audio != null && !audio.isRemote
           ? () => context.push(
                 "${app_paths.AUDIOS_PAGE}/detail",
                 extra: audio,
@@ -852,6 +1197,8 @@ class _ListeningTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final audio = StatisticsService.findAudioByPath(path);
+    final isRemote = audio?.isRemote ??
+        (path.startsWith("http://") || path.startsWith("https://"));
     final scheme = Theme.of(context).colorScheme;
 
     return ListTile(
@@ -871,13 +1218,14 @@ class _ListeningTile extends StatelessWidget {
             )
           : null,
       title: Text(
-        audio?.title ?? path.split("\\").last,
+        audio?.title ?? _fallbackAudioTitle(path),
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
         style: const TextStyle(fontSize: 14),
       ),
       subtitle: Text(
         [
+          if (isRemote) "在线",
           if (audio != null) audio.artist,
           StatisticsService.formatDuration(totalSeconds),
         ].join(" · "),
@@ -893,7 +1241,7 @@ class _ListeningTile extends StatelessWidget {
           fontSize: 13,
         ),
       ),
-      onTap: audio != null
+      onTap: audio != null && !audio.isRemote
           ? () => context.push(
                 "${app_paths.AUDIOS_PAGE}/detail",
                 extra: audio,
@@ -938,6 +1286,8 @@ class _StatTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final audio = StatisticsService.findAudioByPath(path);
+    final isRemote = audio?.isRemote ??
+        (path.startsWith("http://") || path.startsWith("https://"));
     final scheme = Theme.of(context).colorScheme;
 
     return ListTile(
@@ -957,13 +1307,14 @@ class _StatTile extends StatelessWidget {
             )
           : null,
       title: Text(
-        audio?.title ?? path.split("\\").last,
+        audio?.title ?? _fallbackAudioTitle(path),
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
         style: const TextStyle(fontSize: 14),
       ),
       subtitle: Text(
         [
+          if (isRemote) "在线",
           if (audio != null) audio.artist,
           "$playCount 次",
         ].join(" · "),
@@ -979,7 +1330,7 @@ class _StatTile extends StatelessWidget {
           fontSize: 16,
         ),
       ),
-      onTap: audio != null
+      onTap: audio != null && !audio.isRemote
           ? () => context.push(
                 "${app_paths.AUDIOS_PAGE}/detail",
                 extra: audio,

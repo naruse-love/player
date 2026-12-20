@@ -124,6 +124,7 @@ class BassPlayer {
 
         /// check if the channel has completed
         if (playerState == PlayerState.stopped) {
+          timer.cancel();
           _playerStateStreamController.add(PlayerState.completed);
         }
       },
